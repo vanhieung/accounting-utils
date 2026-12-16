@@ -23,6 +23,7 @@ const api = {
   setActiveMst: (mst) => ipcRenderer.invoke('set-active-mst', mst),
   setFolderOrganization: (enabled) => ipcRenderer.invoke('set-organize-folders', enabled),
   getFolderOrganization: () => ipcRenderer.invoke('get-organize-folders'),
+  solveCaptchaSvg: (svg) => ipcRenderer.invoke('solve-captcha-svg', svg),
   deleteXmlBatch: (items) => ipcRenderer.invoke('delete-xml-batch', items),
   exportAccountsExcel: () => ipcRenderer.invoke('export-accounts-excel'),
   getTemplates: () => ipcRenderer.invoke('get-templates'),
@@ -264,7 +265,7 @@ function initApp() {
             padding: 7px;
             border-radius: 9px;
             display: grid;
-            grid-template-columns: minmax(0, 1fr) auto auto auto;
+            grid-template-columns: minmax(0, 1fr) auto auto auto auto;
             gap: 5px;
             align-items: center;
           }
@@ -951,6 +952,7 @@ function initApp() {
               </div>
               <input type="hidden" id="account-select" value="">
               <button class="btn-small" id="btn-fill-account" title="Điền tài khoản vào trang hóa đơn">${uiIcon('key', 15)} Điền</button>
+              <button class="btn-small btn-icon" id="btn-solve-captcha" title="Giải CAPTCHA đang hiển thị" aria-label="Giải CAPTCHA đang hiển thị">${uiIcon('check', 14)} <span class="btn-label">Captcha</span></button>
               <button class="btn-small btn-icon" id="btn-manage-accounts" title="Quản lý tài khoản" aria-label="Quản lý tài khoản">${uiIcon('users', 14)} <span class="btn-label">Quản lý</span></button>
               <button class="btn-small btn-icon" id="btn-history" title="Mở lịch sử tải và xuất" aria-label="Mở lịch sử">${uiIcon('clock', 14)} <span class="btn-label">Lịch sử</span></button>
             </div>
@@ -1363,6 +1365,7 @@ function initApp() {
       });
 
       this.btnFillAccount = this.shadow.getElementById('btn-fill-account');
+      this.btnSolveCaptcha = this.shadow.getElementById('btn-solve-captcha');
       this.btnManageAccounts = this.shadow.getElementById('btn-manage-accounts');
       this.btnHistory = this.shadow.getElementById('btn-history');
       this.historyModal = this.shadow.getElementById('history-modal');
@@ -1533,10 +1536,110 @@ function initApp() {
             }
           }
           if (mstFilled || pwdFilled) {
-            this.showToast('Đã điền thông tin đăng nhập', { type: 'info' });
+            this.showToast('Đã điền thông tin đăng nhập. Bấm nút Captcha để điền mã, sau đó kiểm tra và đăng nhập.', { type: 'info' });
           } else {
             this.showToast('Không tìm thấy ô đăng nhập trên trang này', { type: 'warning' });
           }
+        }
+      });
+
+      this.btnSolveCaptcha.addEventListener('click', async () => {
+        const isVisible = (element) => {
+          if (!element) return false;
+          const style = window.getComputedStyle(element);
+          const bounds = element.getBoundingClientRect();
+          return style.display !== 'none' && style.visibility !== 'hidden' && bounds.width > 0 && bounds.height > 0;
+        };
+        const visibleInputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
+        const loginUsername = visibleInputs.find(input => {
+          const name = (input.name || '').toLowerCase();
+          const id = (input.id || '').toLowerCase();
+          const placeholder = (input.placeholder || '').toLowerCase();
+          return input.type !== 'hidden' && (
+            name.includes('username') || name.includes('tendangnhap') || name === 'mst' ||
+            id.includes('username') || id.includes('tendangnhap') || id === 'mst' ||
+            placeholder.includes('tên đăng nhập') || placeholder.includes('mã số thuế') ||
+            placeholder.includes('tendangnhap')
+          );
+        });
+        const loginPassword = visibleInputs.find(input => input.type === 'password');
+
+        let loginScope = null;
+        if (loginUsername && loginPassword) {
+          const loginForm = loginPassword.closest('form');
+          if (loginForm && loginForm.contains(loginUsername)) {
+            const hasVisibleCaptchaImage = Array.from(loginForm.querySelectorAll('img[alt="captcha"]')).some(isVisible);
+            const hasVisibleCaptchaInput = Array.from(loginForm.querySelectorAll('input#cvalue')).some(isVisible);
+            if (hasVisibleCaptchaImage && hasVisibleCaptchaInput) loginScope = loginForm;
+          }
+
+          if (!loginScope) {
+            for (let candidate = loginPassword.parentElement; candidate && candidate !== document.body; candidate = candidate.parentElement) {
+              if (!candidate.contains(loginUsername)) continue;
+              const hasVisibleCaptchaImage = Array.from(candidate.querySelectorAll('img[alt="captcha"]')).some(isVisible);
+              const hasVisibleCaptchaInput = Array.from(candidate.querySelectorAll('input#cvalue')).some(isVisible);
+              if (hasVisibleCaptchaImage && hasVisibleCaptchaInput) {
+                loginScope = candidate;
+                break;
+              }
+            }
+          }
+        }
+
+        const captchaImage = loginScope
+          ? Array.from(loginScope.querySelectorAll('img[alt="captcha"]')).find(isVisible)
+          : null;
+        const captchaInput = loginScope
+          ? Array.from(loginScope.querySelectorAll('input#cvalue')).find(isVisible)
+          : null;
+
+        if (!captchaImage || !captchaInput) {
+          this.showToast('Không tìm thấy CAPTCHA trong form đăng nhập. Hãy mở form đăng nhập rồi thử lại.', { type: 'warning' });
+          return;
+        }
+
+        this.btnSolveCaptcha.disabled = true;
+        this.btnSolveCaptcha.innerHTML = `${loadingIcon(14)} <span class="btn-label">Đang giải</span>`;
+        try {
+          const source = captchaImage.currentSrc || captchaImage.src;
+          let svg;
+          if (/^data:image\/svg\+xml[;,]/i.test(source)) {
+            const commaIndex = source.indexOf(',');
+            const payload = source.slice(commaIndex + 1);
+            if (/;base64,/i.test(source.slice(0, commaIndex + 1))) {
+              const binary = atob(payload);
+              const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+              svg = new TextDecoder().decode(bytes);
+            } else {
+              svg = decodeURIComponent(payload);
+            }
+          } else if (source.startsWith('blob:')) {
+            svg = await fetch(source).then(response => response.text());
+          } else if (source.startsWith(`${location.origin}/`)) {
+            const response = await fetch(source, { credentials: 'include', cache: 'no-store' });
+            if (response.ok) svg = await response.text();
+          }
+
+          if (!svg || !svg.includes('<svg')) {
+            throw new Error('Ảnh CAPTCHA hiện tại không chứa SVG có thể đọc được.');
+          }
+
+          const answer = await window.electronAPI.solveCaptchaSvg(svg);
+          if (!answer) {
+            throw new Error('Không khớp được CAPTCHA với bảng glyph. Hãy tải CAPTCHA mới rồi thử lại.');
+          }
+
+          const valueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+          valueSetter.call(captchaInput, answer);
+          captchaInput.dispatchEvent(new Event('input', { bubbles: true }));
+          captchaInput.dispatchEvent(new Event('change', { bubbles: true }));
+          captchaInput.focus();
+          this.showToast('Đã điền mã CAPTCHA. Vui lòng kiểm tra trước khi đăng nhập.', { type: 'success' });
+        } catch (error) {
+          this.showToast(error.message || 'Không thể giải CAPTCHA hiện tại.', { type: 'error' });
+        } finally {
+          this.btnSolveCaptcha.innerHTML = `${uiIcon('check', 14)} <span class="btn-label">Captcha</span>`;
+          this.btnSolveCaptcha.disabled = false;
         }
       });
 
@@ -2394,7 +2497,7 @@ function initApp() {
         this.setState('WAITING_FOR_TABLE');
         const table = document.querySelector(this.selectors.resultTable);
         if (!table) {
-          throw new Error('Không tìm thấy bảng kết quả. Vui lòng bấm Tìm kiếm trên web Thuế trước.');
+          throw new Error('Chưa có bảng kết quả. Vui lòng đăng nhập trên cổng Thuế, điền CAPTCHA bằng nút Captcha, chọn điều kiện và bấm Tìm kiếm trước khi chạy tải.');
         }
 
         while (!signal.aborted) {

@@ -5,6 +5,7 @@ const fsPromises = require('fs').promises;
 const { autoUpdater } = require('electron-updater');
 const { Worker } = require('worker_threads');
 const { processInvoiceXMLFile, parseInvoiceXML, classifyInvoice } = require('./invoice_matcher');
+const { solveSvgCaptcha } = require('./captcha_solver');
 
 // Lazy-loaded heavy modules — only imported on first use to speed up app startup
 let _JSZip = null;
@@ -1385,6 +1386,16 @@ ipcMain.handle('set-organize-folders', (event, enabled) => {
 
 
 ipcMain.handle('get-organize-folders', () => organizeFoldersByMst);
+
+ipcMain.handle('solve-captcha-svg', (event, svg) => {
+  if (!batchDownloadWindow || batchDownloadWindow.isDestroyed() || event.sender !== batchDownloadWindow.webContents) {
+    throw new Error('Không thể xử lý CAPTCHA từ cửa sổ này.');
+  }
+  if (typeof svg !== 'string' || svg.length > 100000 || !svg.includes('<svg')) {
+    throw new Error('Dữ liệu SVG CAPTCHA không hợp lệ.');
+  }
+  return solveSvgCaptcha(svg);
+});
 
 ipcMain.handle('delete-xml-batch', async (event, items) => {
   if (!Array.isArray(items)) return { success: false };
